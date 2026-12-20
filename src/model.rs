@@ -115,10 +115,11 @@ pub enum FieldKind {
     Select,
     Rating,
     Color,
+    Section,
 }
 
 impl FieldKind {
-    pub const ALL: [FieldKind; 14] = [
+    pub const ALL: [FieldKind; 15] = [
         FieldKind::Text,
         FieldKind::LongText,
         FieldKind::Number,
@@ -133,6 +134,7 @@ impl FieldKind {
         FieldKind::Select,
         FieldKind::Rating,
         FieldKind::Color,
+        FieldKind::Section,
     ];
 }
 
@@ -153,6 +155,7 @@ impl std::fmt::Display for FieldKind {
             FieldKind::Select => "Select (options)",
             FieldKind::Rating => "Rating (1-5)",
             FieldKind::Color => "Color",
+            FieldKind::Section => "Section (nested fields)",
         })
     }
 }
@@ -169,11 +172,13 @@ pub struct Field {
     pub value: String,
     /// Select options, comma separated.
     pub options: String,
+    /// Nested fields (only used by `FieldKind::Section`).
+    pub children: Vec<Field>,
 }
 
 impl Default for Field {
     fn default() -> Self {
-        Self { id: new_id(), name: "Field".into(), kind: FieldKind::Text, value: String::new(), options: String::new() }
+        Self { id: new_id(), name: "Field".into(), kind: FieldKind::Text, value: String::new(), options: String::new(), children: vec![] }
     }
 }
 

@@ -59,6 +59,8 @@ pub enum Msg {
     DeleteBlock(String),
     MoveBlock(String, i32),
     ToggleBlock(String),
+    ToggleField(String),
+    Filter(String),
     NewKind(FieldKind),
     AddField(String),
     FieldName(String, String),
@@ -116,6 +118,7 @@ pub struct GamesTool {
     editors: HashMap<String, text_editor::Content>,
     new_kind: FieldKind,
     confirm_delete: Option<String>,
+    filter: String,
     // dex tracker
     dex_query: String,
     dex_search: String,
@@ -140,8 +143,58 @@ fn find_block<'a>(g: &'a mut Game, id: &str) -> Option<&'a mut Block> {
     g.sections.iter_mut().flat_map(|s| s.blocks.iter_mut()).find(|b| b.id == id)
 }
 
+fn find_in<'a>(fields: &'a mut [Field], id: &str) -> Option<&'a mut Field> {
+    for f in fields.iter_mut() {
+        if f.id == id {
+            return Some(f);
+        }
+        if let Some(x) = find_in(&mut f.children, id) {
+            return Some(x);
+        }
+    }
+    None
+}
+
 fn find_field<'a>(g: &'a mut Game, id: &str) -> Option<&'a mut Field> {
-    g.sections.iter_mut().flat_map(|s| s.blocks.iter_mut()).flat_map(|b| b.fields.iter_mut()).find(|f| f.id == id)
+    for b in g.sections.iter_mut().flat_map(|s| s.blocks.iter_mut()) {
+        if let Some(f) = find_in(&mut b.fields, id) {
+            return Some(f);
+        }
+    }
+    None
+}
+
+/// Runs `f(siblings, index)` for the field with this id, wherever it is nested.
+fn with_siblings(fields: &mut Vec<Field>, id: &str, f: &mut dyn FnMut(&mut Vec<Field>, usize)) -> bool {
+    if let Some(i) = fields.iter().position(|x| x.id == id) {
+        f(fields, i);
+        return true;
+    }
+    fields.iter_mut().any(|x| with_siblings(&mut x.children, id, f))
+}
+
+/// All fields including nested ones.
+fn flatten<'a>(fields: &'a [Field], out: &mut Vec<&'a Field>) {
+    for f in fields {
+        out.push(f);
+        flatten(&f.children, out);
+    }
+}
+
+fn name_matches(f: &Field, q: &str) -> bool {
+    f.name.to_lowercase().contains(q)
+}
+
+/// True if the field, or anything nested in it, matches the (lowercase) query.
+fn field_matches(f: &Field, q: &str) -> bool {
+    name_matches(f, q)
+        || (f.kind != FieldKind::Section && f.value.to_lowercase().contains(q))
+        || f.options.to_lowercase().contains(q)
+        || f.children.iter().any(|c| field_matches(c, q))
+}
+
+fn block_matches(b: &Block, q: &str) -> bool {
+    b.title.to_lowercase().contains(q) || b.fields.iter().any(|f| field_matches(f, q))
 }
 
 impl GamesTool {
@@ -155,6 +208,7 @@ impl GamesTool {
             editors: HashMap::new(),
             new_kind: FieldKind::Text,
             confirm_delete: None,
+            filter: String::new(),
             dex_query: String::new(),
             dex_search: String::new(),
             dex_filter: None,
@@ -188,7 +242,11 @@ impl GamesTool {
     }
 
     fn sync_editors(&mut self, g: &Game) {
-        for f in g.sections.iter().flat_map(|s| &s.blocks).flat_map(|b| &b.fields) {
+        let mut all = vec![];
+        for b in g.sections.iter().flat_map(|s| &s.blocks) {
+            flatten(&b.fields, &mut all);
+        }
+        for f in all {
             if f.kind == FieldKind::LongText && !self.editors.contains_key(&f.id) {
                 self.editors.insert(f.id.clone(), text_editor::Content::with_text(&f.value));
             }
@@ -197,7 +255,11 @@ impl GamesTool {
 
     fn sprite_tasks(&mut self, g: &Game, sh: &Shared) -> Task<Msg> {
         let mut tasks = vec![];
-        for f in g.sections.iter().flat_map(|s| &s.blocks).flat_map(|b| &b.fields) {
+        let mut all = vec![];
+        for b in g.sections.iter().flat_map(|s| &s.blocks) {
+            flatten(&b.fields, &mut all);
+        }
+        for f in all {
             match f.kind {
                 FieldKind::Pokemon => tasks.push(self.sprites.request(species_id(&sh.names, &f.value), Msg::Sprite)),
                 FieldKind::PokemonTeam => {
@@ -460,18 +522,32 @@ impl GamesTool {
                     b.collapsed = !b.collapsed;
                 }
             }
+            Msg::ToggleField(id) => {
+                if let Some(f) = game!().and_then(|g| find_field(g, &id)) {
+                    f.value = if f.value == "collapsed" { String::new() } else { "collapsed".into() };
+                }
+            }
+            Msg::Filter(q) => {
+                self.filter = q;
+                changed = false;
+            }
             Msg::NewKind(k) => {
                 self.new_kind = k;
                 changed = false;
             }
             Msg::AddField(bid) => {
                 let kind = self.new_kind;
-                if let Some(b) = game!().and_then(|g| find_block(g, &bid)) {
-                    let mut f = Field { kind, name: kind.to_string(), ..Default::default() };
-                    if kind == FieldKind::Rating {
-                        f.value = "0".into();
+                let mut f = Field { kind, name: kind.to_string(), ..Default::default() };
+                if kind == FieldKind::Rating {
+                    f.value = "0".into();
+                }
+                // `bid` is either a block id or the id of a Section field.
+                if let Some(g) = game!() {
+                    if let Some(b) = find_block(g, &bid) {
+                        b.fields.push(f);
+                    } else if let Some(parent) = find_field(g, &bid) {
+                        parent.children.push(f);
                     }
-                    b.fields.push(f);
                 }
             }
             Msg::FieldName(id, n) => {
@@ -483,6 +559,9 @@ impl GamesTool {
                 if let Some(f) = game!().and_then(|g| find_field(g, &id)) {
                     f.kind = k;
                     f.value.clear();
+                    if k != FieldKind::Section {
+                        f.children.clear();
+                    }
                     if k == FieldKind::Rating {
                         f.value = "0".into();
                     }
@@ -511,7 +590,11 @@ impl GamesTool {
             Msg::DeleteField(id) => {
                 if let Some(g) = game!() {
                     for b in g.sections.iter_mut().flat_map(|s| s.blocks.iter_mut()) {
-                        b.fields.retain(|f| f.id != id);
+                        if with_siblings(&mut b.fields, &id, &mut |v, i| {
+                            v.remove(i);
+                        }) {
+                            break;
+                        }
                     }
                 }
                 self.editors.remove(&id);
@@ -519,8 +602,8 @@ impl GamesTool {
             Msg::MoveField(id, d) => {
                 if let Some(g) = game!() {
                     for b in g.sections.iter_mut().flat_map(|s| s.blocks.iter_mut()) {
-                        if let Some(i) = b.fields.iter().position(|f| f.id == id) {
-                            dir_move(&mut b.fields, i, d);
+                        if with_siblings(&mut b.fields, &id, &mut |v, i| dir_move(v, i, d)) {
+                            break;
                         }
                     }
                 }
@@ -811,7 +894,32 @@ impl GamesTool {
         let tabs = row(g.sections.iter().enumerate().map(|(i, s)| btn_sel(th, s.name.clone(), i == self.section, Msg::SelectSection(i)).into()))
             .spacing(4)
             .wrap();
-        let mut col = column![row![tabs, btn(th, "＋ Section", Some(Msg::AddSection))].spacing(8)].spacing(10);
+        let q = self.filter.trim().to_lowercase();
+        let filter_bar = row![
+            input(th, "🔍 Filter fields, blocks and values…", &self.filter, Msg::Filter).width(Length::Fill),
+            btn(th, "Clear", if self.filter.is_empty() { None } else { Some(Msg::Filter(String::new())) }),
+        ]
+        .spacing(8);
+        if !q.is_empty() {
+            let mut col = column![filter_bar].spacing(10);
+            let mut found = 0;
+            for s in &g.sections {
+                let hits: Vec<&Block> = s.blocks.iter().filter(|b| block_matches(b, &q)).collect();
+                if hits.is_empty() {
+                    continue;
+                }
+                col = col.push(text(s.name.clone()).size(15).color(th.accent()));
+                for b in hits {
+                    found += 1;
+                    col = col.push(self.block_view(sh, b, Some(q.clone())));
+                }
+            }
+            if found == 0 {
+                col = col.push(muted(th, "No fields match."));
+            }
+            return col.into();
+        }
+        let mut col = column![filter_bar, row![tabs, btn(th, "＋ Section", Some(Msg::AddSection))].spacing(8)].spacing(10);
         let Some(section) = g.sections.get(self.section) else {
             return col
                 .push(muted(th, "Add a section such as “Gym Leaders”, “Story Acts” or “Characters”, then fill it with blocks."))
@@ -827,12 +935,12 @@ impl GamesTool {
             .spacing(8),
         );
         for b in &section.blocks {
-            col = col.push(self.block_view(sh, b));
+            col = col.push(self.block_view(sh, b, None));
         }
         col.into()
     }
 
-    fn block_view<'a>(&'a self, sh: &'a Shared, b: &'a Block) -> Element<'a, Msg> {
+    fn block_view<'a>(&'a self, sh: &'a Shared, b: &'a Block, q: Option<String>) -> Element<'a, Msg> {
         let th = sh.th;
         let head = row![
             btn(th, if b.collapsed { "▸" } else { "▾" }, Some(Msg::ToggleBlock(b.id.clone()))),
@@ -848,10 +956,18 @@ impl GamesTool {
         .spacing(6)
         .align_y(Alignment::Center);
         let mut c = column![head].spacing(10);
-        if !b.collapsed {
+        if let Some(q) = &q {
+            // Filtering: show only the matching fields (all of them if the block title matches).
+            let all = b.title.to_lowercase().contains(q.as_str());
+            for f in &b.fields {
+                if all || field_matches(f, q) {
+                    c = c.push(self.field_view(sh, f, Some(q.as_str()), all));
+                }
+            }
+        } else if !b.collapsed {
             c = c.push(field_row("Thumbnail", th, self.image_slot(th, b.thumbnail.as_deref(), Target::BlockThumb(b.id.clone()), 80.0)));
             for f in &b.fields {
-                c = c.push(self.field_view(sh, f));
+                c = c.push(self.field_view(sh, f, None, false));
             }
             let kinds: Vec<String> = FieldKind::ALL.iter().map(|k| k.to_string()).collect();
             c = c.push(
@@ -867,11 +983,17 @@ impl GamesTool {
         card(th, c)
     }
 
-    fn field_view<'a>(&'a self, sh: &'a Shared, f: &'a Field) -> Element<'a, Msg> {
+    fn field_view<'a>(&'a self, sh: &'a Shared, f: &'a Field, q: Option<&str>, show_all: bool) -> Element<'a, Msg> {
         let th = sh.th;
         let id = f.id.clone();
         let kinds: Vec<String> = FieldKind::ALL.iter().map(|k| k.to_string()).collect();
+        let toggle: Element<Msg> = if f.kind == FieldKind::Section {
+            btn(th, if f.value == "collapsed" && q.is_none() { "▸" } else { "▾" }, Some(Msg::ToggleField(id.clone()))).into()
+        } else {
+            Space::new().into()
+        };
         let head = row![
+            toggle,
             input(th, "Field name", &f.name, {
                 let id = id.clone();
                 move |n| Msg::FieldName(id.clone(), n)
@@ -1001,6 +1123,33 @@ impl GamesTool {
                         .into()
                 }))
                 .into()
+            }
+            FieldKind::Section => {
+                let filtering = q.is_some();
+                let all = show_all || q.map_or(false, |q| name_matches(f, q));
+                if filtering || f.value != "collapsed" {
+                    let mut c = column![].spacing(8);
+                    for ch in &f.children {
+                        if q.map_or(true, |q| all || field_matches(ch, q)) {
+                            c = c.push(self.field_view(sh, ch, q, all));
+                        }
+                    }
+                    if !filtering {
+                        let kinds: Vec<String> = FieldKind::ALL.iter().map(|k| k.to_string()).collect();
+                        c = c.push(
+                            row![
+                                pick(th, kinds, Some(self.new_kind.to_string()), |s| {
+                                    Msg::NewKind(FieldKind::ALL.into_iter().find(|k| k.to_string() == s).unwrap_or(FieldKind::Text))
+                                }),
+                                btn(th, "＋ Add to section", Some(Msg::AddField(id.clone()))),
+                            ]
+                            .spacing(8),
+                        );
+                    }
+                    container(c).padding(iced::Padding { left: 18.0, ..iced::Padding::ZERO }).into()
+                } else {
+                    muted(th, format!("{} hidden field(s)", f.children.len())).into()
+                }
             }
             FieldKind::Color => {
                 let c = parse_color(&f.value);
@@ -1143,4 +1292,50 @@ fn parse_color(s: &str) -> Option<Color> {
     }
     let v = u32::from_str_radix(h, 16).ok()?;
     Some(Color::from_rgb8((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(name: &str, value: &str) -> Field {
+        Field { name: name.into(), value: value.into(), ..Default::default() }
+    }
+
+    fn nested() -> Vec<Field> {
+        let inner = Field { kind: FieldKind::Section, children: vec![f("Ace", "Charizard")], ..f("Team", "") };
+        let outer = Field { kind: FieldKind::Section, children: vec![inner, f("Badge", "Boulder")], ..f("Brock", "") };
+        vec![outer, f("Notes", "hello")]
+    }
+
+    #[test]
+    fn filter_matches_through_nesting() {
+        let v = nested();
+        assert!(field_matches(&v[0], "charizard"));
+        assert!(field_matches(&v[0], "team"));
+        assert!(!field_matches(&v[1], "charizard"));
+        assert!(!field_matches(&v[0], "pikachu"));
+    }
+
+    #[test]
+    fn find_and_delete_nested() {
+        let mut v = nested();
+        let id = v[0].children[0].children[0].id.clone();
+        assert_eq!(find_in(&mut v, &id).unwrap().name, "Ace");
+        assert!(with_siblings(&mut v, &id, &mut |s, i| {
+            s.remove(i);
+        }));
+        assert!(v[0].children[0].children.is_empty());
+        let mut all = vec![];
+        flatten(&v, &mut all);
+        assert_eq!(all.len(), 4);
+    }
+
+    #[test]
+    fn move_nested_field() {
+        let mut v = nested();
+        let id = v[0].children[1].id.clone();
+        with_siblings(&mut v, &id, &mut |s, i| dir_move(s, i, -1));
+        assert_eq!(v[0].children[0].name, "Badge");
+    }
 }
