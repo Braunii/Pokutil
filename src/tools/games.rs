@@ -327,6 +327,10 @@ impl GamesTool {
                 games.games.iter_mut().find(|g| Some(&g.id) == gid.as_ref())
             };
         }
+        // Any other user action cancels a pending "confirm delete".
+        if !matches!(msg, Msg::DeleteGame(_) | Msg::DeleteSection | Msg::DeleteField(_) | Msg::Sprite(..) | Msg::DexLists(_)) {
+            self.confirm_delete = None;
+        }
         match msg {
             Msg::OpenGame(id) => {
                 self.game = Some(id);
@@ -483,12 +487,19 @@ impl GamesTool {
             }
             Msg::DeleteSection => {
                 let i = self.section;
+                changed = false;
                 if let Some(g) = game!() {
-                    if i < g.sections.len() {
-                        g.sections.remove(i);
+                    if let Some(id) = g.sections.get(i).map(|s| s.id.clone()) {
+                        if self.confirm_delete.as_ref() == Some(&id) {
+                            g.sections.remove(i);
+                            self.section = i.saturating_sub(1);
+                            self.confirm_delete = None;
+                            changed = true;
+                        } else {
+                            self.confirm_delete = Some(id);
+                        }
                     }
                 }
-                self.section = self.section.saturating_sub(1);
             }
             Msg::AddBlock => {
                 let i = self.section;
@@ -588,7 +599,12 @@ impl GamesTool {
                 }
             }
             Msg::DeleteField(id) => {
-                if let Some(g) = game!() {
+                let is_section = game!().and_then(|g| find_field(g, &id)).map(|f| f.kind == FieldKind::Section) == Some(true);
+                if is_section && self.confirm_delete.as_ref() != Some(&id) {
+                    self.confirm_delete = Some(id);
+                    changed = false;
+                } else if let Some(g) = game!() {
+                    self.confirm_delete = None;
                     for b in g.sections.iter_mut().flat_map(|s| s.blocks.iter_mut()) {
                         if with_siblings(&mut b.fields, &id, &mut |v, i| {
                             v.remove(i);
@@ -596,8 +612,8 @@ impl GamesTool {
                             break;
                         }
                     }
+                    self.editors.remove(&id);
                 }
-                self.editors.remove(&id);
             }
             Msg::MoveField(id, d) => {
                 if let Some(g) = game!() {
@@ -928,7 +944,11 @@ impl GamesTool {
         col = col.push(
             row![
                 input(th, "Section name", &section.name, Msg::RenameSection).width(220),
-                btn(th, "Delete section", Some(Msg::DeleteSection)),
+                btn(
+                    th,
+                    if self.confirm_delete.as_ref() == Some(&section.id) { "Confirm delete?" } else { "Delete section" },
+                    Some(Msg::DeleteSection)
+                ),
                 Space::new().width(Length::Fill),
                 btn(th, "＋ Add block", Some(Msg::AddBlock)),
             ]
@@ -1005,7 +1025,7 @@ impl GamesTool {
             }),
             btn(th, "↑", Some(Msg::MoveField(id.clone(), -1))),
             btn(th, "↓", Some(Msg::MoveField(id.clone(), 1))),
-            btn(th, "✕", Some(Msg::DeleteField(id.clone()))),
+            btn(th, if self.confirm_delete.as_ref() == Some(&f.id) { "Confirm delete?" } else { "✕" }, Some(Msg::DeleteField(id.clone()))),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
