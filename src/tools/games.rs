@@ -493,7 +493,7 @@ impl GamesTool {
             Msg::AddBlock => {
                 let i = self.section;
                 if let Some(s) = game!().and_then(|g| g.sections.get_mut(i)) {
-                    s.blocks.push(Block::default());
+                    s.blocks.insert(0, Block::default());
                 }
             }
             Msg::BlockTitle(id, t) => {
